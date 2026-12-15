@@ -1,0 +1,11 @@
+out/
+cache/
+lib/
+
+.env
+*.bin
+*.abi
+artifacts/
+
+__pycache__/
+*.pyc

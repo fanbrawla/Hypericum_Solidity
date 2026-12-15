@@ -1,0 +1,297 @@
+/*
+   This product is distributed under 2-term BSD-license terms
+
+   Copyright (c) 2023, QApp. All rights reserved.
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are met:
+
+   1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+   2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+   ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+   WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+   DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+   ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+   (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+   LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+   ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+   (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+   SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*/
+
+#include "wotsc.h"
+#include "include/params.h"
+#include "streebog.h"
+#include "drbg.h"
+#include "params.h"
+#include "hash.h"
+#include "adrs.h"
+
+#include "utils.h"
+
+#include <string.h>
+
+int chain(
+    const hash_algo_t hash_algo,
+    const uint8_t *pk_seed,
+    const uint8_t *x,
+    size_t j,
+    size_t k,
+    hypericum_adrs_t *adrs,
+    uint8_t *element)
+{
+    const size_t output_size = hash_algo->output_size;
+
+    if (k <= 0)
+    {
+        memcpy(element, x, output_size);
+        return 0;
+    }
+
+    if (j + k > HYPERICUM_W - 1)
+    {
+        return EINVAL;
+    }
+
+    int res = chain(hash_algo, pk_seed, x, j, k - 1, adrs, element);
+
+    hypericum_adrs_set_wots_hash_hash_address(adrs, j + k - 1);
+
+    hypericum_f(hash_algo, pk_seed, adrs, element, element);
+
+    return 0;
+}
+
+uint8_t convert_w_unpack(
+    const uint8_t *msg_packed, uint8_t *out)
+{
+    if (msg_packed == NULL || out == NULL)
+    {
+        return 1;
+    }
+
+    const uint16_t BYTE_BITS = 8;
+    const uint16_t wbits = HYPERICUM_W_BITS;
+    uint8_t *cur = out;
+
+    const uint16_t mask = HYPERICUM_W - 1;
+    for (size_t i = 0; i < HYPERICUM_N_BYTES; ++i)
+    {
+        for (uint16_t acc = wbits; acc <= BYTE_BITS; acc += wbits, ++cur)
+        {
+            *cur = (msg_packed[i] >> (BYTE_BITS - acc)) & mask;
+        }
+    }
+    return 0;
+}
+
+int hash_convert(
+    const hash_algo_t hash_algo,
+    const uint8_t *pk_seed,
+    hypericum_adrs_t *adrs,
+    const uint8_t *msg,
+    uint32_t s_wn,
+    uint8_t *base_w,
+    uint8_t *s)
+{
+    int ret = 0;
+
+    hypericum_adrs_set_type(adrs, address_sign_msg_wots);
+    hypericum_adrs_set_suffix(adrs, 0);
+
+    const size_t msg_bytes = HYPERICUM_N_BYTES;
+    ALLOC_ON_STACK(uint8_t, d, msg_bytes);
+
+    uint32_t s_new = 0;
+    for (uint32_t i = 0; i < HYPERICUM_MAX_ITERATIONS; ++i)
+    {
+        fill_bytes32(s, s_new);
+        hypericum_h_select(hash_algo, pk_seed, adrs, s, msg, d);
+
+        convert_w_unpack(d, base_w);
+
+        uint32_t s_cur = 0;
+        for (size_t i = 0; i < HYP_L; ++i)
+        {
+            s_cur += base_w[i];
+        }
+        if (s_cur == s_wn)
+        {
+            break;
+        }
+        s_new++;
+    }
+    return ret;
+}
+
+int hypericum_generate_wots_sk(
+    const hash_algo_t hash_algo,
+    const uint8_t *sk_seed,
+    const uint8_t *pk_seed,
+    hypericum_adrs_t *adrs,
+    uint8_t *result_sk)
+{
+    hypericum_adrs_set_type(adrs, address_keygen_wots);
+    hypericum_adrs_set_suffix(adrs, 0); // sets chain; element is always zero
+
+    uint8_t *sk_iterator = result_sk;
+    for (int i = 0; i < HYP_L; ++i, sk_iterator += HYPERICUM_N_BYTES)
+    {
+        hypericum_adrs_set_keygen_wots_chain_address(adrs, i);
+        hypericum_prf(hash_algo, sk_seed, pk_seed, adrs, sk_iterator);
+    }
+
+    return 0;
+}
+
+int hypericum_generate_wots_pk(
+    const hash_algo_t hash_algo,
+    const uint8_t *sk_seed,
+    const uint8_t *pk_seed,
+    hypericum_adrs_t *adrs,
+    uint8_t *result_pk)
+{
+    size_t sk_size = HYPERICUM_N_BYTES * HYP_L;
+    size_t pk_tmp_size = sk_size;
+    ALLOC_ON_STACK(uint8_t, sk, sk_size);
+    ALLOC_ON_STACK(uint8_t, pk_tmp, pk_tmp_size);
+
+    int err_sk =
+        hypericum_generate_wots_sk(hash_algo, sk_seed, pk_seed, adrs, sk);
+    if (err_sk != 0)
+    {
+        return err_sk;
+    }
+
+    hypericum_adrs_set_type(adrs, address_wots_hash);
+    uint8_t *pk_iterator = pk_tmp;
+    const uint8_t *sk_iterator = sk;
+    for (int i = 0; i < HYP_L; i++, pk_iterator += HYPERICUM_N_BYTES,
+             sk_iterator += HYPERICUM_N_BYTES)
+    {
+        hypericum_adrs_set_wots_hash_chain_address(adrs, i);
+        int chain_err = chain(
+            hash_algo, pk_seed, sk_iterator, 0, HYPERICUM_W - 1, adrs, pk_iterator);
+        if (chain_err != 0)
+        {
+            return chain_err;
+        }
+    }
+
+    hypericum_adrs_set_type(adrs, address_wots_pk);
+    hypericum_adrs_set_suffix(adrs, 0);
+    hypericum_thl(hash_algo, pk_seed, adrs, pk_tmp, result_pk);
+    return 0;
+}
+
+int hypericum_sign_wots(
+    const hash_algo_t hash_algo,
+    const uint8_t *msg,
+    const uint8_t *sk_seed,
+    const uint8_t *pk_seed,
+    hypericum_adrs_t *adrs,
+    uint8_t *result_sig)
+{
+    const size_t base_w_size = HYP_L;
+    ALLOC_ON_STACK(uint8_t, base_w, base_w_size);
+
+    int ret = 0;
+    // first l elements are signature itself, and the last 32-bits are salt.
+    uint8_t *out_salt = &result_sig[HYP_L * HYPERICUM_N_BYTES];
+    if ((ret = hash_convert(
+             hash_algo, pk_seed, adrs, msg, HYP_S_WN, base_w, out_salt)) != 0)
+    {
+        return ret;
+    }
+
+    const size_t sk_size = HYPERICUM_N_BYTES * HYP_L;
+    ALLOC_ON_STACK(uint8_t, sk, sk_size);
+    int err_sk =
+        hypericum_generate_wots_sk(hash_algo, sk_seed, pk_seed, adrs, sk);
+    if (err_sk != 0)
+    {
+        return err_sk;
+    }
+
+    hypericum_adrs_set_type(adrs, address_wots_hash);
+    uint8_t *sig_iterator = result_sig;
+    const uint8_t *sk_iterator = sk;
+    const uint8_t *b_iterator = base_w;
+    for (int i = 0; i < HYP_L; i++, sig_iterator += HYPERICUM_N_BYTES,
+             sk_iterator += HYPERICUM_N_BYTES, ++b_iterator)
+    {
+        hypericum_adrs_set_wots_hash_chain_address(adrs, i);
+        int err_chain = chain(
+            hash_algo, pk_seed, sk_iterator, 0, *b_iterator, adrs,
+            sig_iterator);
+        if (err_chain != 0)
+        {
+            return err_chain;
+        }
+    }
+
+    return ret;
+}
+
+int hypericum_generate_wots_pk_from_sig(
+    const hash_algo_t hash_algo,
+    const uint8_t *sig,
+    const uint8_t *msg,
+    const uint8_t *pk_seed,
+    hypericum_adrs_t *adrs,
+    uint8_t *result_pk)
+{
+    size_t sig_size = HYP_L * HYPERICUM_N_BYTES;
+    const uint8_t *s = sig + sig_size;
+
+    hypericum_adrs_set_type(adrs, address_sign_msg_wots);
+    hypericum_adrs_set_suffix(adrs, 0);
+
+    const size_t d_size = HYPERICUM_N_BYTES;
+    ALLOC_ON_STACK(uint8_t, d, d_size);
+
+    hypericum_h_select(hash_algo, pk_seed, adrs, s, msg, d);
+
+    const size_t base_w_size = HYP_L;
+    ALLOC_ON_STACK(uint8_t, base_w, base_w_size);
+    convert_w_unpack(d, base_w);
+
+    uint32_t s_actual = 0;
+    for (size_t i = 0; i < HYP_L; ++i)
+    {
+        s_actual += base_w[i];
+    }
+
+    if (s_actual != HYP_S_WN)
+    {
+        return -1;
+    }
+
+    hypericum_adrs_set_type(adrs, address_wots_hash);
+    const size_t pk_tmp_size = HYP_L * HYPERICUM_N_BYTES;
+    ALLOC_ON_STACK(uint8_t, pk_tmp, pk_tmp_size);
+    const uint8_t *sig_iterator = sig;
+    const uint8_t *b_iterator = base_w;
+    uint8_t *pk_iterator = pk_tmp;
+    for (int i = 0; i < HYP_L; ++i, sig_iterator += HYPERICUM_N_BYTES,
+             pk_iterator += HYPERICUM_N_BYTES, ++b_iterator)
+    {
+        hypericum_adrs_set_wots_hash_chain_address(adrs, i);
+        int err_chain = chain(
+            hash_algo, pk_seed, sig_iterator, *b_iterator,
+            HYPERICUM_W - 1 - *b_iterator, adrs, pk_iterator);
+        if (err_chain != 0)
+        {
+            return 1;
+        }
+    }
+
+    hypericum_adrs_set_type(adrs, address_wots_pk);
+    hypericum_thl(hash_algo, pk_seed, adrs, pk_tmp, result_pk);
+    return 0;
+}

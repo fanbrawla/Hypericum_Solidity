@@ -1,0 +1,16 @@
+[profile.default]
+src = "src"
+test = "test/unit"
+script = "script"
+out = "out"
+libs = ["lib"]
+via_ir = true
+optimizer = true
+optimizer_runs = 2000
+gas_limit = 1000000000
+fs_permissions = [{ access = "read", path = "./test/vectors" }]
+
+[profile.integration]
+test = "test/integration"
+gas_limit = 10000000000
+code_size_limit = 100000
